@@ -26,9 +26,17 @@ channel: https://www.are.na/charles-broskoski/arena-influences
 ```
 ````
 
+API addresses (`https://api.are.na/v3/channels/<slug>`) and Markdown links
+(`[text](url)`, which Obsidian may create when you paste a URL) work too.
+
+**Share links don't.** An `are.na/share/…` link holds a private sharing code,
+not the channel's name, and the Are.na API can't look it up. Open the channel
+on Are.na and copy the address from the browser instead
+(`are.na/<user>/<channel>`).
+
 ### Per-block options
 
-Any global setting can be overridden inside a block:
+You can override the grid defaults inside a block:
 
 ````markdown
 ```arena
@@ -60,6 +68,13 @@ to read the rest. `caption: true` / `false` still work as aliases for `title` /
 `none`.
 
 ## Settings
+
+Grid settings update open grids immediately. Options written in a block take
+priority over global defaults. If any grid requests full width, the whole
+note uses the pane width while that grid is displayed.
+
+Open **Settings → Are.na Channels** on Obsidian 1.7.2 or newer. From 1.13
+onward you can also search for individual settings by name.
 
 - **Access token** — a Personal Access Token from
   [are.na/settings/personal-access-tokens](https://www.are.na/settings/personal-access-tokens).

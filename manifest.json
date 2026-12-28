@@ -1,7 +1,7 @@
 {
 	"id": "arena-channels",
 	"name": "Are.na Channels",
-	"version": "1.1.0",
+	"version": "1.1.1",
 	"minAppVersion": "1.7.2",
 	"description": "Render Are.na channels as live, responsive masonry grids inside your notes with a simple code block.",
 	"author": "Francesco Bernini",

@@ -1,6 +1,6 @@
 import {
 	Editor,
-	MarkdownPostProcessorContext,
+	MarkdownRenderChild,
 	MarkdownView,
 	Notice,
 	Plugin,
@@ -34,7 +34,10 @@ interface BlockParams {
 
 interface RenderInstance {
 	el: HTMLElement;
-	params: BlockParams;
+	source: string;
+	channel: string;
+	blocks?: ArenaBlock[];
+	revision: number;
 }
 
 interface CacheEntry {
@@ -43,6 +46,9 @@ interface CacheEntry {
 }
 
 const VARIANTS: ImageVariant[] = ["small", "medium", "large", "original"];
+
+/** An are.na/share/<code> link, which the API cannot resolve to a channel. */
+const SHARE_LINK = /are\.na\/share\//i;
 
 export default class ArenaChannelsPlugin extends Plugin {
 	settings!: ArenaSettings;
@@ -55,14 +61,25 @@ export default class ArenaChannelsPlugin extends Plugin {
 
 		this.registerMarkdownCodeBlockProcessor(
 			"arena",
-			async (source, el, _ctx: MarkdownPostProcessorContext) => {
+			async (source, el, ctx) => {
 				const params = this.parseParams(source);
 				if (!params.channel) {
 					this.renderError(el, "Missing 'channel:' in the arena block.");
 					return;
 				}
-				const instance: RenderInstance = { el, params };
+				if (SHARE_LINK.test(params.channel)) {
+					this.renderError(
+						el,
+						"Share links can't be read through the Are.na API. Use the " +
+							"channel's address (are.na/<user>/<channel>) or its slug.",
+					);
+					return;
+				}
+				const instance: RenderInstance = { el, source, channel: params.channel, revision: 0 };
+				const child = new MarkdownRenderChild(el);
+				child.register(() => this.instances.delete(instance));
 				this.instances.add(instance);
+				ctx.addChild(child);
 				await this.renderGrid(instance);
 			},
 		);
@@ -71,7 +88,8 @@ export default class ArenaChannelsPlugin extends Plugin {
 			id: "refresh-arena-grids",
 			name: "Refresh Are.na grids",
 			callback: async () => {
-				this.cache.clear();
+				// Keep earlier, slower requests from repopulating the new cache.
+				this.cache = new Map();
 				await this.refreshAll();
 				new Notice("Are.na grids refreshed.");
 			},
@@ -108,16 +126,8 @@ export default class ArenaChannelsPlugin extends Plugin {
 	}
 
 	onunload(): void {
-		// Grids may live in popout windows, so sweep every document we touched.
-		const docs = new Set<Document>([activeDocument]);
-		this.instances.forEach((inst) => docs.add(inst.el.doc));
 		this.instances.clear();
 		this.cache.clear();
-		docs.forEach((doc) =>
-			doc
-				.querySelectorAll(".arena-full-width")
-				.forEach((el) => el.removeClass("arena-full-width")),
-		);
 	}
 
 	/**
@@ -149,19 +159,25 @@ export default class ArenaChannelsPlugin extends Plugin {
 			const file = this.app.vault.getAbstractFileByPath(state.file);
 			if (!(file instanceof TFile)) continue;
 			const content = await this.app.vault.cachedRead(file);
-			if (!this.hasArenaBlock(content)) continue;
+			if (!this.settings.openInReadingMode || !this.hasArenaBlock(content)) continue;
 			// Materialize a deferred view first, otherwise the restored source
 			// mode overwrites our change once the view loads.
 			await leaf.loadIfDeferred();
-			await leaf.setViewState({ ...vs, state: { ...state, mode: "preview" } });
+			const current = leaf.getViewState();
+			if (!this.settings.openInReadingMode || current.type !== "markdown" ||
+				current.state?.file !== state.file || current.state.mode === "preview") continue;
+			await leaf.setViewState({ ...current, state: { ...current.state, mode: "preview" } });
 		}
 	}
 
 	/** Flip a markdown view to Reading view if its note has an arena block. */
 	private async switchToReadingIfArena(view: MarkdownView): Promise<void> {
-		if (!view.file || view.getMode() === "preview") return;
-		const content = await this.app.vault.cachedRead(view.file);
-		if (!this.hasArenaBlock(content)) return;
+		const file = view.file;
+		if (!this.settings.openInReadingMode || !file || view.getMode() === "preview") return;
+		const content = await this.app.vault.cachedRead(file);
+		if (!this.settings.openInReadingMode || view.file !== file ||
+			view.leaf.view !== view || view.getMode() === "preview" ||
+			!this.hasArenaBlock(content)) return;
 		await view.leaf.setViewState({
 			type: "markdown",
 			state: { ...view.getState(), mode: "preview" },
@@ -173,9 +189,18 @@ export default class ArenaChannelsPlugin extends Plugin {
 		return /^[ \t]*`{3,}[ \t]*arena\b/m.test(content);
 	}
 
-	/** Re-render every live grid (used when settings change). */
-	async rerenderGrids(): Promise<void> {
-		await this.refreshAll();
+	/** Redraw from existing data without refetching while a slider moves. */
+	rerenderGrids(changed: keyof ArenaSettings): void {
+		const layoutOnly = changed === "gap" || changed === "defaultColumns" || changed === "fullWidth";
+		for (const instance of this.instances) {
+			if (!instance.blocks) continue;
+			const grid = instance.el.querySelector<HTMLElement>(".arena-grid");
+			if (layoutOnly && grid) {
+				this.applyLayout(grid, this.parseParams(instance.source));
+			} else {
+				this.drawGrid(instance, instance.blocks);
+			}
+		}
 	}
 
 	/* ---------------------------------------------------------------- params */
@@ -242,10 +267,18 @@ export default class ArenaChannelsPlugin extends Plugin {
 	}
 
 	private normalizeSlug(input: string): string {
-		const v = input.trim();
-		// Accept a full Are.na URL and extract the slug.
-		const m = v.match(/are\.na\/[^/]+\/([^/?#\s]+)/);
-		if (m) return m[1];
+		let v = input.trim();
+		// Obsidian can turn a pasted URL into a Markdown link: use its target.
+		const md = v.match(/^\[[^\]]*\]\(([^)\s]+)\)$/);
+		if (md) v = md[1];
+		// A share link's code is not a slug; keep it whole so it gets reported.
+		if (SHARE_LINK.test(v)) return v;
+		// API address: api.are.na/v3/channels/<slug>
+		const api = v.match(/api\.are\.na\/v\d+\/channels\/([^/?#\s]+)/);
+		if (api) return api[1];
+		// Web address: are.na/<user>/<slug>
+		const web = v.match(/are\.na\/[^/]+\/([^/?#\s]+)/);
+		if (web) return web[1];
 		return v;
 	}
 
@@ -268,26 +301,34 @@ export default class ArenaChannelsPlugin extends Plugin {
 	/* --------------------------------------------------------------- render */
 
 	private async renderGrid(instance: RenderInstance): Promise<void> {
-		const { el, params } = instance;
+		const { el, channel } = instance;
+		const revision = ++instance.revision;
+		instance.blocks = undefined;
 		el.empty();
-		this.applyFullWidth(el, params.fullWidth);
-
-		const grid = el.createDiv({ cls: "arena-grid" });
-		grid.style.setProperty("--arena-col", `${params.columns}px`);
-		grid.style.setProperty("--arena-gap", `${params.gap}px`);
-
-		const loading = grid.createDiv({ cls: "arena-loading", text: "Loading Are.na…" });
+		el.createDiv({ cls: "arena-loading", text: "Loading Are.na…" });
 
 		let blocks: ArenaBlock[];
 		try {
-			blocks = await this.getBlocks(params.channel);
+			blocks = await this.getBlocks(channel);
 		} catch (err) {
+			if (!this.instances.has(instance) || revision !== instance.revision) return;
 			const msg = err instanceof Error ? err.message : String(err);
-			this.renderError(el, `Could not load "${params.channel}". ${msg}`);
+			this.renderError(el, `Could not load "${channel}". ${msg}`);
 			return;
 		}
 
-		loading.remove();
+		// The note may have closed or refreshed while the request was in flight.
+		if (!this.instances.has(instance) || revision !== instance.revision) return;
+		instance.blocks = blocks;
+		this.drawGrid(instance, blocks);
+	}
+
+	private drawGrid(instance: RenderInstance, blocks: ArenaBlock[]): void {
+		const { el, source } = instance;
+		const params = this.parseParams(source);
+		el.empty();
+		const grid = el.createDiv({ cls: "arena-grid" });
+		this.applyLayout(grid, params);
 
 		if (blocks.length === 0) {
 			grid.createDiv({ cls: "arena-empty", text: "This channel has no blocks." });
@@ -299,26 +340,10 @@ export default class ArenaChannelsPlugin extends Plugin {
 		}
 	}
 
-	/**
-	 * Lift the note out of "Readable line length" when the grid wants the
-	 * full pane width. The class lands on the view container, so it only
-	 * affects panes that actually show an arena block.
-	 */
-	private applyFullWidth(el: HTMLElement, on: boolean): void {
-		let tries = 0;
-		const apply = () => {
-			const view = el.closest<HTMLElement>(
-				".markdown-source-view, .markdown-preview-view",
-			);
-			if (view) {
-				view.toggleClass("arena-full-width", on);
-				return;
-			}
-			// The block is still detached while the note renders, and how many
-			// frames that takes varies by view mode, so keep looking briefly.
-			if (++tries < 10) el.win.requestAnimationFrame(apply);
-		};
-		apply();
+	private applyLayout(grid: HTMLElement, params: BlockParams): void {
+		grid.toggleClass("arena-full-width", params.fullWidth);
+		grid.style.setProperty("--arena-col", `${params.columns}px`);
+		grid.style.setProperty("--arena-gap", `${params.gap}px`);
 	}
 
 	private renderCell(grid: HTMLElement, b: ArenaBlock, params: BlockParams): void {
@@ -396,24 +421,21 @@ export default class ArenaChannelsPlugin extends Plugin {
 
 	private async refreshAll(): Promise<void> {
 		for (const inst of [...this.instances]) {
-			if (!inst.el.isConnected) {
-				this.instances.delete(inst);
-				continue;
-			}
-			await this.renderGrid(inst);
+			if (this.instances.has(inst)) await this.renderGrid(inst);
 		}
 	}
 
 	/* ---------------------------------------------------------------- fetch */
 
 	private async getBlocks(slug: string): Promise<ArenaBlock[]> {
-		const hit = this.cache.get(slug);
+		const cache = this.cache;
+		const hit = cache.get(slug);
 		const ttl = this.settings.cacheMinutes * 60 * 1000;
 		if (hit && ttl > 0 && Date.now() - hit.ts < ttl) {
 			return hit.blocks;
 		}
 		const blocks = await fetchChannelBlocks(slug, this.settings.token);
-		this.cache.set(slug, { blocks, ts: Date.now() });
+		if (ttl > 0) cache.set(slug, { blocks, ts: Date.now() });
 		return blocks;
 	}
 

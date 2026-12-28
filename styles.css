@@ -1,14 +1,9 @@
 /* Are.na Channels — masonry grid */
 
-/* Full width: the plugin tags the view container of any pane showing an
-   arena grid, lifting it out of "Readable line length". Core constrains
-   content via --file-line-width, so widening the variable is enough. */
-.arena-full-width {
+/* Scope the width to the lifetime of the grid, even when a pane is reused. */
+.markdown-preview-view:has(.arena-grid.arena-full-width),
+.markdown-source-view:has(.arena-grid.arena-full-width) {
 	--file-line-width: 100%;
-}
-
-.arena-settings-tip {
-	margin-top: 1em;
 }
 
 .arena-grid {
